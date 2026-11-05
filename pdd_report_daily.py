@@ -2,12 +2,13 @@
 # 功能：读取拼多多订单Excel，按状态过滤，提取字段并生成规范数据表
 
 import os
+import re
 import sys
 import csv
 from typing import Optional
-from tkinter import Tk, filedialog
+from tkinter import Tk, filedialog, messagebox
 from openpyxl import Workbook, load_workbook
-from openpyxl.styles import Font, Alignment, Border, Side
+from openpyxl.styles import Font, Alignment, Border, Side, PatternFill
 from datetime import datetime
 
 
@@ -39,16 +40,16 @@ DESKTOP = get_desktop_path()
 
 HEADERS = [
     "序号", "日期", "地址", "规格", "颜色", "尺寸", "总米数",
-    "封口", "封口个数", "滑轮", "滑轮个数", "膨胀螺丝/套",
+    "封口", "封口个数", "滑轮", "滑轮个数", "膨胀螺丝/套", "子母螺丝/套",
     "免钉胶/套", "安装码", "安装码数量", "连接器", "连接器数量",
-    "配件", "配件数量", "备注", "订单号", "快递单号/订单编号"
+    "配件", "配件数量", "备注", "订单号", "快递单号/订单编号", "异常说明"
 ]
 
 OUTPUT_KEYS = [
     "序号", "日期", "地址", "规格", "颜色", "尺寸", "总米数",
-    "封口", "封口个数", "滑轮", "滑轮个数", "膨胀螺丝/套",
+    "封口", "封口个数", "滑轮", "滑轮个数", "膨胀螺丝/套", "子母螺丝/套",
     "免钉胶/套", "安装码", "安装码数量", "连接器", "连接器数量",
-    "配件", "配件数量", "备注", "订单号", "快递单号/订单编号"
+    "配件", "配件数量", "备注", "订单号", "快递单号/订单编号", "异常说明"
 ]
 
 # 有效订单状态（只保留这些状态的行）
@@ -77,8 +78,18 @@ CHINESE_NUMBERS = {
 }
 
 
-# 配件统计表的品类顺序（与明细表字段一一对应）
-STAT_CATEGORIES = ["封口", "滑轮", "膨胀螺丝/套", "免钉胶/套", "安装码", "连接器", "配件"]
+# 配件统计表的品类顺序（与仓库配件表 1105 的大类一致）
+STAT_CATEGORIES = ["轨道", "封口", "安装码", "滑轮", "连接器", "辅料", "配件"]
+
+# 竖版明细统计表只统计"配件"，轨道不是配件（它是行标识）
+VERT_CATEGORIES = ["封口", "安装码", "滑轮", "连接器", "辅料", "配件"]
+
+# 横版透视表的大类列（辅料把膨胀螺丝/子母螺丝/免钉胶合并成一个大类）
+PIVOT_CATS = ["封口", "滑轮", "安装码", "连接器", "辅料", "配件"]
+
+# 异常行标红样式（Excel 标准"错误"配色）
+RED_FILL = PatternFill("solid", start_color="FFC7CE", end_color="FFC7CE")
+RED_FONT = Font(color="9C0006")
 
 
 # ============================
@@ -86,7 +97,7 @@ STAT_CATEGORIES = ["封口", "滑轮", "膨胀螺丝/套", "免钉胶/套", "安
 # ============================
 
 def parse_quantity(qty_str: str) -> str:
-    """解析数量，支持阿拉伯数字和中文数字"""
+    """解析数量，支持阿拉伯数字和中文数字（含 二十三 / 一百 这类组合写法）"""
     if not qty_str:
         return "/"
     qty_str = qty_str.strip()
@@ -96,6 +107,15 @@ def parse_quantity(qty_str: str) -> str:
     # 尝试中文数字
     if qty_str in CHINESE_NUMBERS:
         return str(CHINESE_NUMBERS[qty_str])
+    # 组合写法：二十三、四十五、十、十五、二十、一百
+    m = re.fullmatch(r"([一二三四五六七八九])?十([一二三四五六七八九])?", qty_str)
+    if m:
+        tens = CHINESE_NUMBERS.get(m.group(1), 1) if m.group(1) else 1
+        ones = CHINESE_NUMBERS.get(m.group(2), 0) if m.group(2) else 0
+        return str(tens * 10 + ones)
+    m = re.fullmatch(r"([一二三四五六七八九])百", qty_str)
+    if m:
+        return str(CHINESE_NUMBERS[m.group(1)] * 100)
     # 无法识别，返回原值或 "/"
     return qty_str if qty_str else "/"
 
@@ -138,20 +158,160 @@ ACCESSORY_PATTERNS = {
     ],
     "滑轮": [
         "7字纳米大滑块", "7字纳米小滑块", "6号钢片两轮", "6号钢片四轮",
-        "8号钢片两轮", "8号钢片四轮", "10号纳米两轮", "10号纳米两轮白色",
-        "10钢片两轮白色", "15号轴承轮", "轴承轮", "合金轮"
+        "8号钢片两轮", "8号钢片四轮", "8号纳米两轮", "8号隐藏轮",
+        "10号纳米两轮", "10号纳米两轮白色", "10钢片两轮白色",
+        "15号轴承轮", "轴承轮", "合金轮", "钢片走珠"
     ],
     "封口": [
         "F-4", "Z21", "Z22", "002", "006", "219", "大方轨封口", "826封口"
     ],
     "安装码": [
         "28单侧码", "28单顶码", "20单顶码", "20单侧码",
-        "20双顶码", "13单侧码", "13单顶码"
+        "20双顶码", "13单侧码", "13单顶码",
+        "TP支架", "电动轨道L型支架"
     ],
     "配件": [
-        "F-4转弯器"
+        "F-4转弯器", "纳米易拉中方交叉器"
     ]
 }
+
+
+# ── 仓库配件标准目录 ──────────────────────────────────────────
+# 来源：仓库配件（最新版本1105）.xls，共 7 大类 / 113 小类。
+# 统计表按这张表的标准名归类；表里没有的写法会归到「表外」。
+CATALOG = {
+    "轨道": [
+        "219【白】", "219【黑】", "002【白】", "002【黑】", "004【白】", "004【黑】", "005【白】", "005【黑】",
+        "006【白】", "006【黑】", "Z21【白】", "Z21【黑】", "Z22【白】", "Z22【黑】", "Z23【白】", "Z23【黑】",
+        "Z23【香槟】", "Z27A【白】", "F-4【白】", "F-4【黑】", "F-4【香槟】", "CS846【白】", "CS847【白】",
+        "C009【白】", "S-009【白】", "WR303【白】", "1001【白】", "TS420【白】", "826【白】", "HY-01",
+        "纳米易拉中方", "Z27【白】", "CS847A【白】", "219【灰】",
+    ],
+    "封口": [
+        "219封口【香槟】", "002封口【白】", "002封口【黑】", "006封口【白】", "006封口【黑】",
+        "Z21封口【白】", "Z21封口【黑】", "Z22封口【白】", "Z22封口【黑】", "Z23封口【白】",
+        "Z27A封口【白】", "F-4封口【白】", "F-4封口【黑】", "F-4封口【香槟】", "CS846封口【香槟】",
+        "CS847封口【香槟】", "C009封口【白】", "S-009封口【香槟】", "WR303封口【白】", "1001封口【白】",
+        "TS420封口【白】", "826封口【香槟】", "Z27封口【白】", "纳米易拉中方封口【白】",
+        "CS847A封口【白】", "219封口【银灰】",
+    ],
+    "安装码": [
+        "13号单侧码【白】", "13号单侧码【黑】", "13号单侧码【灰】", "13号双侧码【白】",
+        "13号双侧码【黑】", "13号双侧码【灰】", "13号单顶码【白】", "13号双顶码【白】",
+        "20号单顶码【白】", "20号单侧码【白】", "20号双顶码【白】", "20号双侧码【白】",
+        "28号单顶码【白】", "28号双顶码【白】", "28号单侧码【白】", "28号双侧码【白】",
+        "TP支架【白】", "电动轨道L型支架【白】",
+    ],
+    "滑轮": [
+        "钢片走珠【白】", "7字纳米小滑块【白】", "7字纳米小滑块【黑】",
+        "7字纳米大滑块【白】", "7字纳米大滑块【黑】", "6号钢片两轮【白】",
+        "6号钢片两轮【黑】", "6号钢片四轮【白】", "6号钢片四轮【黑】",
+        "8号钢片两轮【白】", "8号钢片两轮【黑】", "8号钢片四轮【白】",
+        "8号钢片四轮【黑】", "8号隐藏轮【白】", "10号轴承轮【蓝】",
+        "10号钢片两轮【白】", "10号纳米两轮【橙】", "10号纳米两轮【白】",
+        "15号轴承轮【蓝】", "8号纳米两轮【白】", "8号纳米两轮【黑】",
+    ],
+    "连接器": [
+        "F525连接器", "F630连接器", "F-4连接器", "Z23连接器", "1001连接器",
+        "CS847连接器", "CS846连接器", "C009连接器", "219连接器",
+    ],
+    "辅料": [
+        "膨胀螺丝", "子母螺丝", "免钉胶",
+    ],
+    "配件": [
+        "F-4转弯器", "纳米易拉中方交叉器",
+    ],
+}
+
+CATALOG_BY_NAME = {}
+for _cat, _items in CATALOG.items():
+    for _name in _items:
+        CATALOG_BY_NAME[_name] = _cat
+
+# 颜色别名：备注里的写法 → 仓库表的写法
+COLOR_ALIAS = {
+    "香槟色": "香槟", "白色": "白", "黑色": "黑", "灰色": "灰",
+    "瓷白": "白", "雅黑": "黑", "银灰色": "银灰",
+}
+
+# 型号数字补"号"：13单侧码 → 13号单侧码、10钢片两轮 → 10号钢片两轮
+# 注意"7字纳米大滑块"数字后面跟"字"，不能补
+_NUMBER_PREFIX_RULES = [
+    (r"^(\d{1,2})(?=(?:单|双))", r"\1号"),
+    (r"^(\d{1,2})(?=(?:钢片|纳米|轴承|隐藏|合金))", r"\1号"),
+]
+
+# 规格前缀里出现这些词，说明备注没写轨道颜色、颜色标签其实属于后面的配件，
+# 这时前缀不是型号（如 "CS847A 1.3米*1根 CS847A封口"），必须再收窄
+_JUNK_PREFIX_RE = re.compile(
+    r"米|根|个|套|封口|单侧码|双侧码|单顶码|双顶码|螺丝|支架|连接器|转弯器|滑块|轮"
+)
+
+
+def normalize_color_tags(text: str) -> str:
+    """把【香槟色】【白色】这类写法统一成仓库表的【香槟】【白】"""
+    def _rep(m):
+        v = m.group(1).strip()
+        return "【" + COLOR_ALIAS.get(v, v) + "】"
+    return re.sub(r"【([^】]*)】", _rep, text)
+
+
+def canon_name(name) -> str:
+    """把一个配件名归一成仓库表的标准写法（不保证一定在表内）"""
+    s = str(name or "").strip()
+    s = re.sub(r"\s+", "", s)
+    s = normalize_color_tags(s)
+    for pat, rep in _NUMBER_PREFIX_RULES:
+        s = re.sub(pat, rep, s)
+    return s
+
+
+def lookup_catalog(name, fallback_cat: str):
+    """
+    查仓库表：命中返回 (标准名, 大类, True)；表外返回 (归一名, fallback_cat, False)
+
+    备注经常省略颜色（如只写"TP支架"，仓库表里叫"TP支架【白】"）：
+    若该型号在表里只有一种颜色，就认这一种；有多种颜色则判为表外，不瞎猜。
+    """
+    s = canon_name(name)
+    cat = CATALOG_BY_NAME.get(s)
+    if cat:
+        return s, cat, True
+    if "【" not in s and s:
+        cands = [k for k in CATALOG_BY_NAME
+                 if k.startswith(s) and re.fullmatch(r"【[^】]+】", k[len(s):])]
+        if len(cands) == 1:
+            return cands[0], CATALOG_BY_NAME[cands[0]], True
+    return s, fallback_cat, False
+
+
+def match_track(spec, color) -> str:
+    """
+    把「规格 + 颜色」拼成仓库表里的轨道小类名，如 219 + 【白】 → 219【白】。
+    备注里"超薄Z21""可弯明装"这类带修饰词的写法，退化为按型号匹配。
+    """
+    spec = "" if str(spec).strip() in ("/", "None", "") else str(spec).strip()
+    color = "" if str(color).strip() in ("/", "None", "") else str(color).strip()
+    s = canon_name(f"{spec}{color}")
+    if s in CATALOG_BY_NAME:
+        return s
+    color_tag = normalize_color_tags(color)
+    # 表里轨道名大多带颜色，这里先去掉颜色再比型号（否则"超薄Z21"匹配不到 Z21【白】）
+    models = sorted({n.split("【")[0] for n in CATALOG["轨道"]}, key=len, reverse=True)
+    for model in models:
+        if model in s:
+            for cand in (model + color_tag, model):
+                if cand in CATALOG_BY_NAME:
+                    return cand
+    return s
+
+
+def _mask_spans(text: str, spans) -> str:
+    """把已识别的片段等长替换成空格（索引不变，后续品类不会重复统计）"""
+    for s_pos, e_pos in spans:
+        text = text[:s_pos] + " " * (e_pos - s_pos) + text[e_pos:]
+    return text
+
 
 def load_accessory_patterns() -> dict:
     """返回硬编码固定的仓库配件关键词映射。"""
@@ -188,37 +348,57 @@ def bei_zhu_chai_jie(remark: str) -> dict:
     if not remark or not remark.strip():
         return {
             "规格": "/", "颜色": "/", "尺寸": "/", "总米数": "/",
-            "封口": "/", "个数": "/", "滑轮": "/", "个数": "/",
-            "膨胀螺丝/套": "/", "安装码": "/", "数量": "/",
-            "连接器": "/", "数量": "/", "配件": "/", "数量": "/",
+            "封口": "/", "封口个数": "/", "滑轮": "/", "滑轮个数": "/",
+            "膨胀螺丝/套": "/", "子母螺丝/套": "/", "免钉胶/套": "/",
+            "安装码": "/", "安装码数量": "/",
+            "连接器": "/", "连接器数量": "/", "配件": "/", "配件数量": "/",
         }
 
-    import re
     # 关键：把换行符等空白统一成空格，避免 \S 跨行匹配导致数值错位
     text = re.sub(r"\s+", " ", remark.strip())
 
     # --- 规格 & 颜色：拆分为两个独立字段 ---
     # 支持的型号前缀：219、Z21、Z22、002、004、005、006、大方轨、826 等
+    _MODEL_HINTS = [
+        "大方轨1001", "大方轨", "826", "219", "Z21", "Z22", "002", "004", "005", "006",
+        "F-4", "骏派TS420", "Z23", "Z27A", "Z27", "CS846", "CS847", "CS847A",
+        "C009", "S-009", "WR303", "1001", "TS420", "HY-01", "纳米易拉中方",
+    ]
     color_match = re.search(r"【(.+?)】", text)
     color_value = color_match.group(1) if color_match else ""
     if color_match:
         prefix = text[:color_match.start()].strip()
         # 进一步检查前缀是否为空，如果是则尝试匹配常见型号
         if not prefix:
-            for model in ["大方轨1001", "大方轨", "826", "219", "Z21", "Z22", "002", "004", "005", "006", "F-4", "骏派TS420"]:
+            for model in _MODEL_HINTS:
                 if text.startswith(model + "【"):
                     prefix = model
                     break
+        # 备注没写轨道颜色、颜色标签出现在配件后面时，前缀会把尺寸/配件一起吞进来
+        # 例："CS847A 1.3米*1根 CS847A封口【白】4个" → 前缀 = "CS847A 1.3米*1根 CS847A封口"
+        # 这类前缀不是型号，只保留其中的型号词；连型号都没有就置空，交给异常检查标红
+        if prefix and _JUNK_PREFIX_RE.search(prefix):
+            narrowed = ""
+            for model in sorted(_MODEL_HINTS, key=len, reverse=True):
+                if model in prefix:
+                    narrowed = model
+                    break
+            prefix = narrowed
         spec = prefix  # 规格 = 前缀型号（不含颜色标签）
         color = f"【{color_value}】"  # 颜色 = 完整【颜色】
     else:
-        # 没有【】时，尝试匹配常见型号开头作为规格
+        # 没有【】时，尝试匹配型号作为规格（允许"超薄Z21"这类带修饰词的写法）
         spec = "/"
         color = "/"
-        for model in ["大方轨1001", "大方轨", "826", "219", "Z21", "Z22", "002", "004", "005", "006", "F-4", "骏派TS420"]:
-            if text.startswith(model):
+        first_tok = text.split(" ")[0].strip()
+        for model in sorted(_MODEL_HINTS, key=len, reverse=True):
+            if model in first_tok:
                 spec = model
                 break
+        # 首个词里带字母/数字、且不是尺寸片段 → 当作轨道型号（如 HY-01）
+        if spec == "/" and first_tok and re.search(r"[A-Za-z0-9]", first_tok) \
+                and "米" not in first_tok and "根" not in first_tok:
+            spec = first_tok
 
     # --- 尺寸 & 总米数：支持 "X米*Y根" 和 "(a+b)米*Y根" 两种格式 ---
     # 支持半角() 和全角（）括号；分组1：括号表达式（如 "1.585+1.2"）；分组2：纯数字（如 "1.2"）；分组3：根数
@@ -259,49 +439,80 @@ def bei_zhu_chai_jie(remark: str) -> dict:
 
     patterns = load_accessory_patterns()
 
-    # --- 封口 ---
-    seal_spec, seal_qty = _find_named_count(patterns.get("封口", []), text)
-    if seal_spec is None:
-        # 支持带颜色标签的格式：219封口【黑】10个
-        seal_match = re.search(r"([^\s]+封口)(?:【([^】]*)】)?\s*([一二三四五六七八九十\d]+)\s*个", text)
-        if seal_match:
-            seal_name = seal_match.group(1)
-            seal_color = seal_match.group(2) or ""
-            seal_spec = f"{seal_name}{('【' + seal_color + '】') if seal_color else ''}"
-            seal_qty = parse_quantity(seal_match.group(3))
-        else:
-            seal_spec, seal_qty = "/", "/"
+    # --- 配件（最先抓：抓完从文本里抹掉，避免"纳米易拉中方交叉器"被滑轮正则误吃） ---
+    pei_items = []      # (在原文中的位置, 名称, 数量) —— 按原文顺序输出
+    _pei_spans = []
+    for pname in sorted(patterns.get("配件", []), key=len, reverse=True):
+        for pm in re.finditer(
+            re.escape(pname) + r"(?:【([^】]*)】)?\s*([一二三四五六七八九十\d]+)\s*个",
+            text,
+        ):
+            color_tag = f"【{pm.group(1)}】" if pm.group(1) else ""
+            pei_items.append((pm.start(), f"{pname}{color_tag}", parse_quantity(pm.group(2))))
+            _pei_spans.append((pm.start(), pm.end()))
+
+    # 等长替换成空格，索引不变，后续品类不会重复统计这几段
+    masked = _mask_spans(text, _pei_spans)
+
+    if pei_items:
+        pei_items.sort(key=lambda x: x[0])
+        pei_spec = "\n".join(n for _, n, _ in pei_items)
+        pei_qty = "\n".join(q for _, _, q in pei_items)
+    else:
+        pei_spec, pei_qty = "/", "/"
+
+    # --- 封口（支持多款：一条备注里可能同时有 CS846封口 和 CS847封口） ---
+    # 抓完立刻抹掉，避免"纳米易拉中方封口"被滑轮正则误判
+    _seal_pattern = re.compile(r"([^\s，,]+封口)(?:【([^】]*)】)?\s*([一二三四五六七八九十\d]+)\s*个")
+    seal_specs, seal_qtys, _seal_spans = [], [], []
+    for mm in _seal_pattern.finditer(masked):
+        seal_specs.append(mm.group(1).strip() + (f"【{mm.group(2)}】" if mm.group(2) else ""))
+        seal_qtys.append(parse_quantity(mm.group(3)))
+        _seal_spans.append(mm.span())
+    masked = _mask_spans(masked, _seal_spans)
+    if seal_specs:
+        seal_spec = "\n".join(seal_specs)
+        seal_qty = "\n".join(seal_qtys)
+    else:
+        seal_spec, seal_qty = "/", "/"
 
     # --- 安装码（支持多款，格内换行） ---
-    # 统一用一条 findall 正则抓取全部安装码，顺序与备注一致
-    # group(1): 前缀数字/字母, group(2): 码类型关键字, group(3): 颜色(可空), group(4): 数量
+    # 码类：group(1) 前缀, group(2) 码类型, group(3) 颜色, group(4) 数量
     _dan_pattern = re.compile(
-        r"([^\s，,]+?)\s*(单侧码|双侧码|单顶码|双顶码)(?:【([^】]*)】)?\s*(\d+)\s*个"
+        r"([^\s，,]+?)\s*(单侧码|双侧码|单顶码|双顶码)(?:【([^】]*)】)?\s*([一二三四五六七八九十\d]+)\s*个"
     )
-    dan_all = _dan_pattern.findall(text)
-    if dan_all:
-        dan_specs, dan_qtys = [], []
-        for prefix, keyword, dan_color, qty in dan_all:
-            color_tag = f"【{dan_color}】" if dan_color else ""
-            dan_specs.append(f"{prefix.strip()} {keyword}{color_tag}")
-            dan_qtys.append(parse_quantity(qty))
-        dan_spec = "\n".join(dan_specs)
-        dan_qty  = "\n".join(dan_qtys)
+    # 支架类（仓库表把 TP支架 / 电动轨道L型支架 也归在安装码下）
+    _zj_pattern = re.compile(
+        r"([A-Za-z\u4e00-\u9fff\-]*?支架)(?:【([^】]*)】)?\s*([一二三四五六七八九十\d]+)\s*(?:个|套)"
+    )
+    dan_items = []      # (位置, 名称, 数量, span)，最后按原文顺序输出
+    for mm in _dan_pattern.finditer(masked):
+        color_tag = f"【{mm.group(3)}】" if mm.group(3) else ""
+        dan_items.append((mm.start(), f"{mm.group(1).strip()} {mm.group(2)}{color_tag}",
+                          parse_quantity(mm.group(4)), mm.span()))
+    for mm in _zj_pattern.finditer(masked):
+        color_tag = f"【{mm.group(2)}】" if mm.group(2) else ""
+        dan_items.append((mm.start(), f"{mm.group(1).strip()}{color_tag}",
+                          parse_quantity(mm.group(3)), mm.span()))
+    dan_items.sort(key=lambda x: x[0])
+    masked = _mask_spans(masked, [x[3] for x in dan_items])
+    if dan_items:
+        dan_spec = "\n".join(x[1] for x in dan_items)
+        dan_qty = "\n".join(x[2] for x in dan_items)
     else:
         dan_spec, dan_qty = "/", "/"
 
     # --- 滑轮（支持多款，格内换行） ---
-    # 用一条 findall 正则抓取全部滑轮条目
     # group(1): 型号名称(含可选前缀数字), group(2): 颜色(可空), group(3): 数量
-    # 前缀数字可选（如"轴承轮" / "10 钢片两轮" 均可匹配）
+    # 前缀数字可选（如"轴承轮" / "10 钢片两轮" / "8号隐藏轮" 均可匹配）
     _wheel_pattern = re.compile(
-        r"(\d*\s*[\w\u4e00-\u9fff]*?"
-        r"(?:纳米|钢片|轴承轮|合金轮|滑块|走珠)"
+        r"(\d*[ ]?[\w\u4e00-\u9fff]*?"
+        r"(?:纳米|钢片|轴承轮|合金轮|滑块|走珠|隐藏轮)"
         r"[\w\u4e00-\u9fff]*?)"
         r"(?:【([^】]*)】)?"
-        r"\s*(\d+)\s*个"
+        r"\s*([一二三四五六七八九十\d]+)\s*个"
     )
-    wheel_all = _wheel_pattern.findall(text)
+    wheel_all = _wheel_pattern.findall(masked)
     if wheel_all:
         lun_specs, lun_qtys = [], []
         for name, wheel_color, qty in wheel_all:
@@ -309,11 +520,11 @@ def bei_zhu_chai_jie(remark: str) -> dict:
             lun_specs.append(f"{name.strip()}{color_tag}")
             lun_qtys.append(parse_quantity(qty))
         lun_spec = "\n".join(lun_specs)
-        lun_qty  = "\n".join(lun_qtys)
+        lun_qty = "\n".join(lun_qtys)
     else:
         # 兜底：从 patterns 字典里的自定义名称里找
         wheel_names = patterns.get("滑轮", []) + ["轴承轮", "合金轮", "8号纳米"]
-        lun_spec, lun_qty = _find_named_count(wheel_names, text)
+        lun_spec, lun_qty = _find_named_count(wheel_names, masked)
         if lun_spec is None:
             lun_spec, lun_qty = "/", "/"
 
@@ -325,37 +536,34 @@ def bei_zhu_chai_jie(remark: str) -> dict:
         r"膨胀螺丝\s*([一二三四五六七八九十\d]+)",
         r"([一二三四五六七八九十\d]+)\s*膨胀螺丝",
     ]:
-        peng_match = re.search(pattern, text)
+        peng_match = re.search(pattern, masked)
         if peng_match:
             break
     peng_qty = parse_quantity(peng_match.group(1)) if peng_match else "/"
 
+    # --- 子母螺丝（仓库表 1105 新增辅料） ---
+    zmu_match = re.search(r"子母螺丝\s*([一二三四五六七八九十\d]+)\s*(?:套|个|包)?", masked)
+    zmu_qty = parse_quantity(zmu_match.group(1)) if zmu_match else "/"
+
     # --- 免钉胶 ---
-    mdj_match = re.search(r"免钉胶\s*([一二三四五六七八九十\d]+)\s*套", text)
+    mdj_match = re.search(r"免钉胶\s*([一二三四五六七八九十\d]+)\s*(?:套|个|包)", masked)
     mdj_qty = parse_quantity(mdj_match.group(1)) if mdj_match else "/"
 
-    # --- 连接器 ---
-    # 支持多种型号前缀：F630、F525、F轨、1001、219、WR303、826 等
-    lian_patterns = [
-        r"(F630连接器|F525连接器|F轨连接器|1001连接器|219连接器|WR303连接器|826连接器|大方轨1001连接器|大方轨连接器|连接器)(?:【([^】]*)】)?\s*([一二三四五六七八九十\d]+)\s*个"
-    ]
-    lian_match = None
-    for pattern in lian_patterns:
-        lian_match = re.search(pattern, text)
-        if lian_match:
-            break
-    if lian_match:
-        lian_name = lian_match.group(1)
-        lian_color = lian_match.group(2) or ""
-        lian_spec = f"{lian_name}{('【' + lian_color + '】') if lian_color else ''}"
-        lian_qty = parse_quantity(lian_match.group(3))
+    # --- 连接器（保留型号，如 F-4连接器 / CS846连接器；支持一条备注多个） ---
+    _lian_pattern = re.compile(
+        r"([A-Za-z0-9][A-Za-z0-9\-]*连接器|大方轨1001连接器|大方轨连接器|F轨连接器|连接器)"
+        r"(?:【([^】]*)】)?\s*([一二三四五六七八九十\d]+)\s*个"
+    )
+    lian_specs, lian_qtys = [], []
+    for mm in _lian_pattern.finditer(masked):
+        color_tag = f"【{mm.group(2)}】" if mm.group(2) else ""
+        lian_specs.append(f"{mm.group(1)}{color_tag}")
+        lian_qtys.append(parse_quantity(mm.group(3)))
+    if lian_specs:
+        lian_spec = "\n".join(lian_specs)
+        lian_qty = "\n".join(lian_qtys)
     else:
         lian_spec, lian_qty = "/", "/"
-
-    # --- 配件 ---
-    pei_spec, pei_qty = _find_named_count(patterns.get("配件", []), text)
-    if pei_spec is None:
-        pei_spec, pei_qty = "/", "/"
 
     return {
         "规格":        spec,
@@ -367,6 +575,7 @@ def bei_zhu_chai_jie(remark: str) -> dict:
         "滑轮":       lun_spec,
         "滑轮个数":   lun_qty,
         "膨胀螺丝/套": peng_qty,
+        "子母螺丝/套": zmu_qty,
         "免钉胶/套":   mdj_qty,
         "安装码":     dan_spec,
         "安装码数量": dan_qty,
@@ -419,6 +628,7 @@ def process_row(row_data: dict) -> dict:
         "滑轮":              _f(parsed.get("滑轮", "")),
         "滑轮个数":          _f(parsed.get("滑轮个数", "")),
         "膨胀螺丝/套":       _f(parsed.get("膨胀螺丝/套", "")),
+        "子母螺丝/套":       _f(parsed.get("子母螺丝/套", "")),
         "免钉胶/套":         _f(parsed.get("免钉胶/套", "")),
         "安装码":            _f(parsed.get("安装码", "")),
         "安装码数量":        _f(parsed.get("安装码数量", "")),
@@ -429,8 +639,36 @@ def process_row(row_data: dict) -> dict:
         "备注":              remark if remark else "/",
         "订单号":            _f(order_id),
         "快递单号/订单编号":  _f(new_tracking),
+        "异常说明":          "",   # 由 main() 判定后填入
     }
     return new_row
+
+
+def check_row_issues(processed: dict) -> list:
+    """
+    判断一行是否"备注不规范"：关键字段（规格/尺寸/总米数）没解析出来。
+    返回问题列表，空列表表示正常。
+    """
+    issues = []
+    if processed.get("规格") in ("", "/", None):
+        issues.append("未识别轨道型号")
+    if processed.get("尺寸") in ("", "/", None):
+        issues.append("缺尺寸")
+    if processed.get("总米数") in ("", "/", None):
+        issues.append("缺总米数")
+    return issues
+
+
+def blank_row(row_data: dict) -> dict:
+    """解析抛异常时的兜底行：只保留能确定的字段，其余填 /"""
+    row = {k: "/" for k in HEADERS}
+    row["规格"] = "/"
+    row["备注"] = str(row_data.get("商家备注", "")).strip() or "/"
+    row["订单号"] = str(row_data.get("订单号", "")).strip() or "/"
+    row["日期"] = "/"
+    row["快递单号/订单编号"] = "/"
+    row["异常说明"] = ""
+    return row
 
 
 def create_output_file() -> Workbook:
@@ -454,108 +692,190 @@ def _to_int(qty) -> Optional[int]:
         return None
 
 
-def collect_stats(stats: dict, processed: dict):
-    """
-    把一行明细中的配件数量累加进统计字典。
+def _to_float(v) -> float:
+    """把米数安全转成浮点数，转不了返回 0"""
+    try:
+        return float(str(v).strip())
+    except (TypeError, ValueError):
+        return 0.0
 
-    stats 结构：{品类: {细分种类: 使用总数}}
-    数据直接取自明细表的解析结果，保证统计与明细永远一致。
+
+def collect_stats(vertical: dict, pivot: dict, processed: dict):
     """
+    把一行明细的配件数量同时累加进两张统计表：
+
+      vertical: {大类: {标准名: 使用总数}}           —— 竖版明细统计
+      pivot   : {轨道小类: {大类或"米数": 数量}}      —— 横版透视
+
+    数据直接取自明细表的解析结果，保证统计与明细永远一致。
+    名称统一归到仓库配件表（1105）的标准名，表里没有的加「（表外）」后缀。
+    """
+    track = match_track(processed.get("规格"), processed.get("颜色"))
+    slot = pivot.setdefault(track, {})
+    slot["米数"] = slot.get("米数", 0.0) + _to_float(processed.get("总米数"))
+
     def add(cat: str, name, qty):
         n = _to_int(qty)
         if n is None or n <= 0:
             return
         if not name:
             return
-        # 规范空白字符（多个空格/换行合并为一个空格）
         name = " ".join(str(name).split())
         if not name or name == "/":
             return
-        bucket = stats.setdefault(cat, {})
-        bucket[name] = bucket.get(name, 0) + n
+        std, real_cat, in_catalog = lookup_catalog(name, cat)
+        if not in_catalog:
+            std = f"{std}（表外）"
+        bucket = vertical.setdefault(real_cat, {})
+        bucket[std] = bucket.get(std, 0) + n
+        slot[real_cat] = slot.get(real_cat, 0) + n
 
-    # 封口（单条目）
-    add("封口", processed.get("封口"), processed.get("封口个数"))
+    def add_multi(cat: str, spec_val, qty_val):
+        """多条目字段（格内换行，规格与数量逐行对应）"""
+        specs = str(spec_val).split("\n")
+        qtys = str(qty_val).split("\n")
+        if len(qtys) < len(specs):
+            qtys += ["/"] * (len(specs) - len(qtys))
+        for s, q in zip(specs, qtys):
+            add(cat, s, q)
 
-    # 滑轮（多条目，格内换行，规格与数量逐行对应）
-    lun_specs = str(processed.get("滑轮", "/")).split("\n")
-    lun_qtys = str(processed.get("滑轮个数", "/")).split("\n")
-    if len(lun_qtys) < len(lun_specs):
-        lun_qtys += ["/"] * (len(lun_specs) - len(lun_qtys))
-    for s, q in zip(lun_specs, lun_qtys):
-        add("滑轮", s, q)
-
-    # 膨胀螺丝 / 免钉胶（无细分型号，只有总量，细分种类填品类名）
-    add("膨胀螺丝/套", "膨胀螺丝", processed.get("膨胀螺丝/套"))
-    add("免钉胶/套", "免钉胶", processed.get("免钉胶/套"))
-
-    # 安装码（多条目，格内换行）
-    dan_specs = str(processed.get("安装码", "/")).split("\n")
-    dan_qtys = str(processed.get("安装码数量", "/")).split("\n")
-    if len(dan_qtys) < len(dan_specs):
-        dan_qtys += ["/"] * (len(dan_specs) - len(dan_qtys))
-    for s, q in zip(dan_specs, dan_qtys):
-        add("安装码", s, q)
-
-    # 连接器 / 配件（单条目）
-    add("连接器", processed.get("连接器"), processed.get("连接器数量"))
-    add("配件", processed.get("配件"), processed.get("配件数量"))
+    add_multi("封口", processed.get("封口"), processed.get("封口个数"))
+    add_multi("安装码", processed.get("安装码"), processed.get("安装码数量"))
+    add_multi("滑轮", processed.get("滑轮"), processed.get("滑轮个数"))
+    add_multi("连接器", processed.get("连接器"), processed.get("连接器数量"))
+    add_multi("配件", processed.get("配件"), processed.get("配件数量"))
+    add("辅料", "膨胀螺丝", processed.get("膨胀螺丝/套"))
+    add("辅料", "子母螺丝", processed.get("子母螺丝/套"))
+    add("辅料", "免钉胶", processed.get("免钉胶/套"))
 
 
-def create_stats_workbook(stats: dict) -> Workbook:
+def create_stats_workbook(vertical: dict, pivot: dict, title: str = "") -> Workbook:
     """
-    根据统计字典生成配件统计表工作簿。
+    生成配件统计表工作簿（两个 sheet）：
 
-    版式（对照案例图）：
-      第1行：A列留空 | B1 细分种类 | C1 使用总数
-      每个品类一块：A列品类名纵向合并居中，B列细分种类，C列使用总数
-      品类块之间空一行；同一品类内按使用总数从高到低排序
+      Sheet1「配件统计（按轨道）」横版透视：
+          行 = 轨道型号 + 颜色，列 = 各大类配件合计 + 配件合计（版式参照衣杆项目）
+          行顺序先按仓库表轨道顺序，再补表外；底部有合计行
+
+      Sheet2「配件明细统计」竖版：
+          品类（纵向合并）| 细分种类 | 使用总数，组间空行，品类内按数量降序
     """
     wb = Workbook()
-    ws = wb.active
-    ws.title = "配件统计"
 
-    thin = Side(style="thin")
+    thin = Side(style="thin", color="CCCCCC")
     border = Border(left=thin, right=thin, top=thin, bottom=thin)
     center = Alignment(horizontal="center", vertical="center")
     right = Alignment(horizontal="right", vertical="center")
+    HDR_BG, SUB_BG = "1F4E79", "2E75B6"
 
-    # 表头
-    ws.cell(row=1, column=1).border = border
-    for col, title in ((2, "细分种类"), (3, "使用总数")):
-        cell = ws.cell(row=1, column=col, value=title)
+    # ══════ Sheet1：横版透视 ══════
+    ws = wb.active
+    ws.title = "配件统计（按轨道）"
+    cols = ["轨道型号", "颜色", "米数总计"] + [f"{c}总计" for c in PIVOT_CATS] + ["配件合计"]
+    ncol = len(cols)
+
+    ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=ncol)
+    tc = ws.cell(1, 1, (title + " — " if title else "") + "配件使用统计表（按轨道 × 大类）")
+    tc.font = Font(bold=True, size=13, color="FFFFFF")
+    tc.fill = PatternFill("solid", start_color=HDR_BG)
+    tc.alignment = center
+    ws.row_dimensions[1].height = 26
+
+    for ci, t in enumerate(cols, 1):
+        c = ws.cell(2, ci, t)
+        c.font = Font(bold=True, size=10, color="FFFFFF")
+        c.fill = PatternFill("solid", start_color=SUB_BG)
+        c.alignment = center
+        c.border = border
+    ws.row_dimensions[2].height = 24
+    ws.freeze_panes = "C3"
+
+    def _part_total(k):
+        return sum(v for kk, v in pivot[k].items() if kk != "米数")
+
+    ordered, seen = [], set()
+    for t in CATALOG["轨道"]:
+        if t in pivot:
+            ordered.append(t)
+            seen.add(t)
+    ordered += sorted([k for k in pivot if k not in seen], key=lambda k: (-_part_total(k), k))
+
+    row = 3
+    for idx, track in enumerate(ordered):
+        d = pivot[track]
+        in_cat = track in CATALOG_BY_NAME
+        if "【" in track:
+            name, color = track.split("【", 1)[0], "【" + track.split("【", 1)[1]
+        else:
+            name, color = track, "/"
+        if not in_cat:
+            name = f"{name}（表外）"
+
+        vals = [name, color, round(d.get("米数", 0.0), 3)]
+        vals += [d.get(c, 0) for c in PIVOT_CATS]
+        vals.append(sum(d.get(c, 0) for c in PIVOT_CATS))
+
+        bg = "FFFFFF" if idx % 2 == 0 else "EBF3FB"
+        for ci, v in enumerate(vals, 1):
+            c = ws.cell(row=row, column=ci, value=v)
+            c.border = border
+            c.font = Font(size=10)
+            c.fill = PatternFill("solid", start_color=bg)
+            c.alignment = center if ci <= 2 else right
+        row += 1
+
+    # 合计行
+    if row > 3:
+        for ci in range(1, ncol + 1):
+            c = ws.cell(row=row, column=ci)
+            c.border = border
+            c.fill = PatternFill("solid", start_color="D6E4F0")
+            c.font = Font(bold=True, size=10)
+            c.alignment = center if ci <= 2 else right
+        ws.cell(row=row, column=1, value="合计")
+        ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=2)
+        for ci in range(3, ncol + 1):
+            total = sum(ws.cell(row=r, column=ci).value or 0 for r in range(3, row))
+            ws.cell(row=row, column=ci, value=round(total, 3))
+
+    ws.column_dimensions["A"].width = 20
+    ws.column_dimensions["B"].width = 9
+    for ci in range(3, ncol + 1):
+        ws.column_dimensions[chr(64 + ci)].width = 12
+
+    # ══════ Sheet2：竖版明细统计 ══════
+    ws2 = wb.create_sheet("配件明细统计")
+    ws2.cell(row=1, column=1).border = border
+    for col, t in ((2, "细分种类"), (3, "使用总数")):
+        cell = ws2.cell(row=1, column=col, value=t)
         cell.font = Font(bold=True)
         cell.alignment = center
         cell.border = border
 
-    row = 2
-    for cat in STAT_CATEGORIES:
-        items = stats.get(cat)
+    r2 = 2
+    for cat in VERT_CATEGORIES:
+        items = vertical.get(cat)
         if not items:
             continue
-        # 同品类内按使用总数从高到低
-        sorted_items = sorted(items.items(), key=lambda kv: kv[1], reverse=True)
-        start = row
-        for name, total in sorted_items:
-            b = ws.cell(row=row, column=2, value=name)
+        start = r2
+        for name, total in sorted(items.items(), key=lambda kv: kv[1], reverse=True):
+            b = ws2.cell(row=r2, column=2, value=name)
             b.border = border
-            c = ws.cell(row=row, column=3, value=total)
+            c = ws2.cell(row=r2, column=3, value=total)
             c.border = border
             c.alignment = right
-            row += 1
-        end = row - 1
-        # 先给品类列每个格子加边框，再纵向合并品类名
-        for r in range(start, end + 1):
-            ws.cell(row=r, column=1).border = border
-        ws.merge_cells(start_row=start, start_column=1, end_row=end, end_column=1)
-        cat_cell = ws.cell(row=start, column=1, value=cat)
+            r2 += 1
+        for r in range(start, r2):
+            ws2.cell(row=r, column=1).border = border
+        ws2.merge_cells(start_row=start, start_column=1, end_row=r2 - 1, end_column=1)
+        cat_cell = ws2.cell(row=start, column=1, value=cat)
         cat_cell.alignment = center
-        row += 1  # 品类块之间空一行
+        r2 += 1  # 品类块之间空一行
 
-    # 列宽
-    ws.column_dimensions["A"].width = 14
-    ws.column_dimensions["B"].width = 26
-    ws.column_dimensions["C"].width = 12
+    ws2.column_dimensions["A"].width = 14
+    ws2.column_dimensions["B"].width = 26
+    ws2.column_dimensions["C"].width = 12
+
     return wb
 
 
@@ -599,12 +919,24 @@ def read_source_file(file_path: str) -> list:
     file_ext = os.path.splitext(file_path)[1].lower()
     
     if file_ext == '.csv':
-        # 处理CSV文件
-        with open(file_path, 'r', encoding='utf-8-sig') as f:  # utf-8-sig 自动处理BOM
-            reader = csv.DictReader(f)
-            # 清理表头中的制表符和空白字符
-            reader.fieldnames = [clean_header(h) for h in reader.fieldnames]
-            all_rows = list(reader)
+        # 处理CSV文件：拼多多导出的CSV可能是 UTF-8（带BOM）也可能是 GBK/GB18030，
+        # 这里按顺序尝试，第一个能解码成功的就用（不影响原有 UTF-8 文件的行为）
+        all_rows = None
+        last_error = None
+        for enc in ('utf-8-sig', 'gb18030'):
+            try:
+                with open(file_path, 'r', encoding=enc, newline='') as f:
+                    reader = csv.DictReader(f)
+                    # 清理表头中的制表符和空白字符
+                    reader.fieldnames = [clean_header(h) for h in reader.fieldnames]
+                    all_rows = list(reader)
+                print(f"   文件编码：{enc}")
+                break
+            except UnicodeDecodeError as e:
+                last_error = e
+                continue
+        if all_rows is None:
+            raise last_error if last_error else RuntimeError(f"无法读取文件：{file_path}")
     else:
         # 处理Excel文件
         wb = load_workbook(file_path)
@@ -661,13 +993,9 @@ def main():
         print("程序退出。")
         return
     
-    # 根据输入文件名生成输出文件名
+    # 输出文件名在跑完后确定：有异常行时文件名里要注明"备注有异常"
     input_filename = os.path.splitext(os.path.basename(source_path))[0]
-    output_filename = f"{input_filename}（已处理）.xlsx"
-    OUTPUT_FILE = os.path.join(DESKTOP, output_filename)
-    
     print(f"   输入文件：{source_path}")
-    print(f"   输出文件：{OUTPUT_FILE}")
 
     # Step 2: 创建新的输出Excel文件
     print("\n📄 Step 2: 创建输出文件...")
@@ -689,35 +1017,99 @@ def main():
         return
 
     # Step 4: 处理每行数据并写入新表
+    # 单行出错不再中断：catch 住记进异常清单，继续处理后面的行
     print("\n⚙️  Step 4: 处理数据并写入新表...")
     seq = 1
-    stats = {}  # 配件统计：{品类: {细分种类: 使用总数}}
+    vertical = {}     # 竖版统计：{大类: {标准名: 使用总数}}
+    pivot = {}        # 横版透视：{轨道小类: {大类或"米数": 数量}}
+    issue_rows = []   # 异常行清单：[(序号, 订单号, 备注, 原因)]
     for row_data in source_rows:
-        processed = process_row(row_data)
+        try:
+            processed = process_row(row_data)
+            issues = check_row_issues(processed)
+        except Exception as exc:
+            processed = blank_row(row_data)
+            issues = ["处理异常：%s" % exc]
+
         processed["序号"] = seq
-        row_values = [str(processed.get(key, "/")) for key in OUTPUT_KEYS]
+        processed["异常说明"] = "；".join(issues) if issues else "/"
+        out_ws.append([str(processed.get(key, "/")) for key in OUTPUT_KEYS])
+
+        if issues:
+            # 整行红色底，方便直接定位修改
+            for ci in range(1, len(HEADERS) + 1):
+                cell = out_ws.cell(row=out_ws.max_row, column=ci)
+                cell.fill = RED_FILL
+                cell.font = RED_FONT
+            issue_rows.append((seq, processed.get("订单号"), processed.get("备注"), "；".join(issues)))
+            print(f"   [{seq}] ⚠️  备注异常（{'；'.join(issues)}）："
+                  f"{str(processed.get('备注', ''))[:30]}")
+        else:
+            collect_stats(vertical, pivot, processed)
+            print(f"   [{seq}] 订单号: {row_data.get('订单号', '-')} | "
+                  f"状态: {row_data.get('订单状态', '-')} | "
+                  f"备注: {str(row_data.get('商家备注', '-'))[:20]}...")
         seq += 1
-        out_ws.append(row_values)
-        collect_stats(stats, processed)
-        print(f"   [{seq - 1}] 订单号: {row_data.get('订单号', '-')} | "
-              f"状态: {row_data.get('订单状态', '-')} | "
-              f"备注: {str(row_data.get('商家备注', '-'))[:20]}...")
 
-    # Step 5: 保存明细表
-    print("\n💾 Step 5: 保存文件...")
-    save_output(out_wb, OUTPUT_FILE)
+    total = seq - 1
+    print(f"\n   共处理 {total} 行 → 正常 {total - len(issue_rows)} 行，"
+          f"备注异常 {len(issue_rows)} 行")
 
-    # Step 6: 生成配件统计表（新增功能，独立文件，不影响原明细表）
-    print("\n📊 Step 6: 生成配件统计表...")
-    if stats:
+    # Step 5: 保存明细表（有异常行时文件名注明）
+    if issue_rows:
+        output_filename = f"{input_filename}（已处理-备注有异常）.xlsx"
+    else:
+        output_filename = f"{input_filename}（已处理）.xlsx"
+    output_file = os.path.join(DESKTOP, output_filename)
+
+    print("\n💾 Step 5: 保存明细表...")
+    save_output(out_wb, output_file)
+
+    # Step 6: 配件统计表（有异常行时本次不做统计，等用户改完备注重跑）
+    stats_file = ""
+    if issue_rows:
+        print("\n📊 Step 6: 检测到备注异常，本次不生成配件统计表。")
+        print("   请按红色行修正备注后重新运行，统计表会在全量跑通时生成。")
+    elif pivot:
+        print("\n📊 Step 6: 生成配件统计表...")
         stats_file = os.path.join(DESKTOP, f"{input_filename}配件统计表.xlsx")
-        stats_wb = create_stats_workbook(stats)
+        stats_wb = create_stats_workbook(vertical, pivot, input_filename)
         stats_wb.save(stats_file)
         print(f"✅ 配件统计表已保存至：{stats_file}")
     else:
         print("⚠️  没有统计到任何配件数量，跳过统计表生成。")
 
     print("\n🎉 处理完成！")
+    show_done_dialog(total, issue_rows, output_file, stats_file)
+
+
+def show_done_dialog(total, issue_rows, output_file, stats_file):
+    """跑完弹窗汇总（exe 是 --windowed，没有控制台，必须弹窗告知）"""
+    lines = [f"共处理 {total} 行"]
+    if issue_rows:
+        lines.append(f"其中 {len(issue_rows)} 行备注异常，已在明细表里标红")
+        lines.append("看「异常说明」列定位问题，改完备注重新跑一遍即可。")
+        lines.append("本次未生成配件统计表。")
+    elif stats_file:
+        lines.append("配件统计表已生成（按轨道透视 + 明细统计 两个 sheet）")
+    lines.append("")
+    lines.append(f"明细表：{output_file}")
+    if stats_file:
+        lines.append(f"统计表：{stats_file}")
+    try:
+        root = Tk()
+        root.withdraw()
+        try:
+            root.attributes("-topmost", True)
+        except Exception:
+            pass
+        if issue_rows:
+            messagebox.showwarning("处理完成（备注有异常）", "\n".join(lines))
+        else:
+            messagebox.showinfo("处理完成", "\n".join(lines))
+        root.destroy()
+    except Exception:
+        pass
 
 
 if __name__ == "__main__":
