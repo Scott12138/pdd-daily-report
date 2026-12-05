@@ -91,6 +91,13 @@ PIVOT_CATS = ["封口", "滑轮", "安装码", "连接器", "辅料", "配件"]
 RED_FILL = PatternFill("solid", start_color="FFC7CE", end_color="FFC7CE")
 RED_FONT = Font(color="9C0006")
 
+# 源文件行号：记录每条订单在源文件里的物理行号（表头算第 1 行），
+# 表外配件要回到源表去核对时，直接按这个行号就能定位。
+# 键名带下划线，避免和拼多多导出的字段重名。
+SRC_LINE_KEY = "__源行号__"
+# line_map 里"表外轨道"的行号用这个命名空间，跟配件大类区分开
+TRACK_LINE_NS = "__表外轨道__"
+
 
 # ============================
 # 工具函数
@@ -171,13 +178,14 @@ ACCESSORY_PATTERNS = {
         "TP支架", "电动轨道L型支架"
     ],
     "配件": [
-        "F-4转弯器", "纳米易拉中方交叉器"
+        # 由下方 CATALOG["配件"] 自动派生（见文件里 CATALOG_BY_NAME 之后的赋值），
+        # 这里不再维护硬编码清单。
     ]
 }
 
 
 # ── 仓库配件标准目录 ──────────────────────────────────────────
-# 来源：仓库配件（最新版本1105）.xls，共 7 大类 / 113 小类。
+# 来源：仓库配件(1).xls（2026-12-05 版），共 7 大类 / 117 小类。
 # 统计表按这张表的标准名归类；表里没有的写法会归到「表外」。
 CATALOG = {
     "轨道": [
@@ -200,7 +208,7 @@ CATALOG = {
         "13号双侧码【黑】", "13号双侧码【灰】", "13号单顶码【白】", "13号双顶码【白】",
         "20号单顶码【白】", "20号单侧码【白】", "20号双顶码【白】", "20号双侧码【白】",
         "28号单顶码【白】", "28号双顶码【白】", "28号单侧码【白】", "28号双侧码【白】",
-        "TP支架【白】", "电动轨道L型支架【白】",
+        "28号单侧码【黑】", "TP支架【白】", "电动轨道支架【白】",
     ],
     "滑轮": [
         "钢片走珠【白】", "7字纳米小滑块【白】", "7字纳米小滑块【黑】",
@@ -212,21 +220,36 @@ CATALOG = {
         "15号轴承轮【蓝】", "8号纳米两轮【白】", "8号纳米两轮【黑】",
     ],
     "连接器": [
-        "F525连接器", "F630连接器", "F-4连接器", "Z23连接器", "1001连接器",
-        "CS847连接器", "CS846连接器", "C009连接器", "219连接器",
+        "F525连接器", "F630连接器", "F轨连接器",
+        "Z23连接器", "1001连接器", "CS847连接器",
+        "CS846连接器", "C009连接器", "219连接器",
+        "WR303连接器", "826连接器",
     ],
     "辅料": [
         "膨胀螺丝", "子母螺丝", "免钉胶",
     ],
     "配件": [
-        "F-4转弯器", "纳米易拉中方交叉器",
+        "F-4转弯器", "纳米易拉中方交叉器", "C009转弯器",
     ],
+}
+
+# 旧写法 → 仓库表新标准名（表里改了名/撤掉的叫法，仍认成新名字，不计表外）
+NAME_ALIAS = {
+    "F-4连接器": "F轨连接器",          # 新表把 F-4连接器 改名为 F轨连接器
+    "电动轨道L型支架": "电动轨道支架",  # 新表把 电动轨道L型支架 改名为 电动轨道支架
 }
 
 CATALOG_BY_NAME = {}
 for _cat, _items in CATALOG.items():
     for _name in _items:
         CATALOG_BY_NAME[_name] = _cat
+
+# 「配件」大类的识别关键词直接从仓库表派生：以后表里多了新配件（比如这次的 C009转弯器），
+# 只改上面的 CATALOG 一处就自动能识别，不会再出现"表里有、程序认不出"的情况。
+ACCESSORY_PATTERNS["配件"] = sorted(
+    {n.split("【")[0] for n in CATALOG["配件"]},
+    key=len, reverse=True,
+)
 
 # 颜色别名：备注里的写法 → 仓库表的写法
 COLOR_ALIAS = {
@@ -263,6 +286,10 @@ def canon_name(name) -> str:
     s = normalize_color_tags(s)
     for pat, rep in _NUMBER_PREFIX_RULES:
         s = re.sub(pat, rep, s)
+    # 旧叫法归到新标准名（F-4连接器 → F轨连接器、电动轨道L型支架 → 电动轨道支架）
+    for _old, _new in NAME_ALIAS.items():
+        if _old in s:
+            s = s.replace(_old, _new)
     return s
 
 
@@ -272,6 +299,9 @@ def lookup_catalog(name, fallback_cat: str):
 
     备注经常省略颜色（如只写"TP支架"，仓库表里叫"TP支架【白】"）：
     若该型号在表里只有一种颜色，就认这一种；有多种颜色则判为表外，不瞎猜。
+
+    反过来，备注多写了个颜色（如"F轨连接器【白】"）而表里该型号本身不分颜色，
+    也归到表内那个名字，不算表外。
     """
     s = canon_name(name)
     cat = CATALOG_BY_NAME.get(s)
@@ -282,6 +312,10 @@ def lookup_catalog(name, fallback_cat: str):
                  if k.startswith(s) and re.fullmatch(r"【[^】]+】", k[len(s):])]
         if len(cands) == 1:
             return cands[0], CATALOG_BY_NAME[cands[0]], True
+    elif "【" in s:
+        base = re.sub(r"【[^】]*】", "", s)
+        if base in CATALOG_BY_NAME:
+            return base, CATALOG_BY_NAME[base], True
     return s, fallback_cat, False
 
 
@@ -700,19 +734,25 @@ def _to_float(v) -> float:
         return 0.0
 
 
-def collect_stats(vertical: dict, pivot: dict, processed: dict):
+def collect_stats(vertical: dict, pivot: dict, processed: dict,
+                  src_line=None, line_map: dict = None):
     """
     把一行明细的配件数量同时累加进两张统计表：
 
       vertical: {大类: {标准名: 使用总数}}           —— 竖版明细统计
       pivot   : {轨道小类: {大类或"米数": 数量}}      —— 横版透视
+      line_map: {(大类, 标准名) / (TRACK_LINE_NS, 轨道小类): [源文件行号...]}
+                只有"表外"的条目才记行号，方便回源表核对
 
     数据直接取自明细表的解析结果，保证统计与明细永远一致。
-    名称统一归到仓库配件表（1105）的标准名，表里没有的加「（表外）」后缀。
+    名称统一归到仓库配件表（117 项版）的标准名，表里没有的加「（表外）」后缀。
     """
     track = match_track(processed.get("规格"), processed.get("颜色"))
     slot = pivot.setdefault(track, {})
     slot["米数"] = slot.get("米数", 0.0) + _to_float(processed.get("总米数"))
+    # 表外轨道也记行号：回源表核对这个轨道为什么没进表时，按行号直接翻
+    if line_map is not None and src_line is not None and track not in CATALOG_BY_NAME:
+        line_map.setdefault((TRACK_LINE_NS, track), []).append(src_line)
 
     def add(cat: str, name, qty):
         n = _to_int(qty)
@@ -726,6 +766,8 @@ def collect_stats(vertical: dict, pivot: dict, processed: dict):
         std, real_cat, in_catalog = lookup_catalog(name, cat)
         if not in_catalog:
             std = f"{std}（表外）"
+            if line_map is not None and src_line is not None:
+                line_map.setdefault((real_cat, std), []).append(src_line)
         bucket = vertical.setdefault(real_cat, {})
         bucket[std] = bucket.get(std, 0) + n
         slot[real_cat] = slot.get(real_cat, 0) + n
@@ -749,17 +791,33 @@ def collect_stats(vertical: dict, pivot: dict, processed: dict):
     add("辅料", "免钉胶", processed.get("免钉胶/套"))
 
 
-def create_stats_workbook(vertical: dict, pivot: dict, title: str = "") -> Workbook:
+def _fmt_lines(lines) -> str:
+    """把行号列表整理成「2，15，37」这种文本：去重、升序、中文逗号拼接"""
+    if not lines:
+        return "/"
+    try:
+        uniq = sorted({int(x) for x in lines})
+    except (TypeError, ValueError):
+        return "/"
+    return "，".join(str(x) for x in uniq)
+
+
+def create_stats_workbook(vertical: dict, pivot: dict, title: str = "",
+                          line_map: dict = None) -> Workbook:
     """
     生成配件统计表工作簿（两个 sheet）：
 
       Sheet1「配件统计（按轨道）」横版透视：
-          行 = 轨道型号 + 颜色，列 = 各大类配件合计 + 配件合计（版式参照衣杆项目）
+          行 = 轨道型号 + 颜色，列 = 各大类配件合计 + 配件合计 + 源文件行号
           行顺序先按仓库表轨道顺序，再补表外；底部有合计行
+          「源文件行号」只在表外轨道行填写
 
       Sheet2「配件明细统计」竖版：
-          品类（纵向合并）| 细分种类 | 使用总数，组间空行，品类内按数量降序
+          品类（纵向合并）| 细分种类 | 使用总数 | 源文件行号
+          组间空行，品类内按数量降序；「源文件行号」只在表外配件行填写
     """
+    if line_map is None:
+        line_map = {}
     wb = Workbook()
 
     thin = Side(style="thin", color="CCCCCC")
@@ -771,8 +829,10 @@ def create_stats_workbook(vertical: dict, pivot: dict, title: str = "") -> Workb
     # ══════ Sheet1：横版透视 ══════
     ws = wb.active
     ws.title = "配件统计（按轨道）"
-    cols = ["轨道型号", "颜色", "米数总计"] + [f"{c}总计" for c in PIVOT_CATS] + ["配件合计"]
+    cols = ["轨道型号", "颜色", "米数总计"] + [f"{c}总计" for c in PIVOT_CATS] \
+           + ["配件合计", "源文件行号"]
     ncol = len(cols)
+    line_col = ncol  # 最后一列 = 源文件行号
 
     ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=ncol)
     tc = ws.cell(1, 1, (title + " — " if title else "") + "配件使用统计表（按轨道 × 大类）")
@@ -814,6 +874,8 @@ def create_stats_workbook(vertical: dict, pivot: dict, title: str = "") -> Workb
         vals = [name, color, round(d.get("米数", 0.0), 3)]
         vals += [d.get(c, 0) for c in PIVOT_CATS]
         vals.append(sum(d.get(c, 0) for c in PIVOT_CATS))
+        # 表外轨道：列出它在源文件里出现的行号（表内轨道留 /）
+        vals.append(_fmt_lines(line_map.get((TRACK_LINE_NS, track))) if not in_cat else "/")
 
         bg = "FFFFFF" if idx % 2 == 0 else "EBF3FB"
         for ci, v in enumerate(vals, 1):
@@ -821,32 +883,38 @@ def create_stats_workbook(vertical: dict, pivot: dict, title: str = "") -> Workb
             c.border = border
             c.font = Font(size=10)
             c.fill = PatternFill("solid", start_color=bg)
-            c.alignment = center if ci <= 2 else right
+            # 行号列是长文本，左对齐 + 自动换行更好读
+            if ci == line_col:
+                c.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+            else:
+                c.alignment = center if ci <= 2 else right
         row += 1
 
-    # 合计行
+    # 合计行（行号列不参与求和）
     if row > 3:
         for ci in range(1, ncol + 1):
             c = ws.cell(row=row, column=ci)
             c.border = border
             c.fill = PatternFill("solid", start_color="D6E4F0")
             c.font = Font(bold=True, size=10)
-            c.alignment = center if ci <= 2 else right
+            c.alignment = center if ci <= 2 or ci == line_col else right
         ws.cell(row=row, column=1, value="合计")
         ws.merge_cells(start_row=row, start_column=1, end_row=row, end_column=2)
-        for ci in range(3, ncol + 1):
+        for ci in range(3, line_col):
             total = sum(ws.cell(row=r, column=ci).value or 0 for r in range(3, row))
             ws.cell(row=row, column=ci, value=round(total, 3))
+        ws.cell(row=row, column=line_col, value="/")
 
     ws.column_dimensions["A"].width = 20
     ws.column_dimensions["B"].width = 9
-    for ci in range(3, ncol + 1):
+    for ci in range(3, line_col):
         ws.column_dimensions[chr(64 + ci)].width = 12
+    ws.column_dimensions[chr(64 + line_col)].width = 26
 
     # ══════ Sheet2：竖版明细统计 ══════
     ws2 = wb.create_sheet("配件明细统计")
     ws2.cell(row=1, column=1).border = border
-    for col, t in ((2, "细分种类"), (3, "使用总数")):
+    for col, t in ((2, "细分种类"), (3, "使用总数"), (4, "源文件行号")):
         cell = ws2.cell(row=1, column=col, value=t)
         cell.font = Font(bold=True)
         cell.alignment = center
@@ -864,6 +932,12 @@ def create_stats_workbook(vertical: dict, pivot: dict, title: str = "") -> Workb
             c = ws2.cell(row=r2, column=3, value=total)
             c.border = border
             c.alignment = right
+            # 表外配件列出其在源文件里出现的行号；表内配件留 /
+            is_outside = "（表外）" in str(name)
+            d = ws2.cell(row=r2, column=4,
+                         value=_fmt_lines(line_map.get((cat, str(name)))) if is_outside else "/")
+            d.border = border
+            d.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
             r2 += 1
         for r in range(start, r2):
             ws2.cell(row=r, column=1).border = border
@@ -875,6 +949,7 @@ def create_stats_workbook(vertical: dict, pivot: dict, title: str = "") -> Workb
     ws2.column_dimensions["A"].width = 14
     ws2.column_dimensions["B"].width = 26
     ws2.column_dimensions["C"].width = 12
+    ws2.column_dimensions["D"].width = 26
 
     return wb
 
@@ -925,11 +1000,16 @@ def read_source_file(file_path: str) -> list:
         last_error = None
         for enc in ('utf-8-sig', 'gb18030'):
             try:
+                rows = []
                 with open(file_path, 'r', encoding=enc, newline='') as f:
                     reader = csv.DictReader(f)
                     # 清理表头中的制表符和空白字符
                     reader.fieldnames = [clean_header(h) for h in reader.fieldnames]
-                    all_rows = list(reader)
+                    # 逐条读，顺便记下这条记录在源文件里的物理行号
+                    for row_dict in reader:
+                        row_dict[SRC_LINE_KEY] = reader.line_num
+                        rows.append(row_dict)
+                all_rows = rows
                 print(f"   文件编码：{enc}")
                 break
             except UnicodeDecodeError as e:
@@ -947,8 +1027,10 @@ def read_source_file(file_path: str) -> list:
         headers = [clean_header(str(h)) if h is not None else "" for h in header_row]
         
         all_rows = []
-        for row in ws.iter_rows(min_row=2, values_only=True):
+        # 第 2 行开始是数据，行号 = 源文件里的真实行号
+        for r_idx, row in enumerate(ws.iter_rows(min_row=2, values_only=True), start=2):
             row_dict = dict(zip(headers, row))
+            row_dict[SRC_LINE_KEY] = r_idx
             all_rows.append(row_dict)
     
     # 过滤有效订单状态，并丢弃备注为空的行
@@ -1022,8 +1104,10 @@ def main():
     seq = 1
     vertical = {}     # 竖版统计：{大类: {标准名: 使用总数}}
     pivot = {}        # 横版透视：{轨道小类: {大类或"米数": 数量}}
+    line_map = {}     # 表外条目 → 源文件行号列表
     issue_rows = []   # 异常行清单：[(序号, 订单号, 备注, 原因)]
     for row_data in source_rows:
+        src_line = row_data.get(SRC_LINE_KEY)
         try:
             processed = process_row(row_data)
             issues = check_row_issues(processed)
@@ -1045,7 +1129,7 @@ def main():
             print(f"   [{seq}] ⚠️  备注异常（{'；'.join(issues)}）："
                   f"{str(processed.get('备注', ''))[:30]}")
         else:
-            collect_stats(vertical, pivot, processed)
+            collect_stats(vertical, pivot, processed, src_line, line_map)
             print(f"   [{seq}] 订单号: {row_data.get('订单号', '-')} | "
                   f"状态: {row_data.get('订单状态', '-')} | "
                   f"备注: {str(row_data.get('商家备注', '-'))[:20]}...")
@@ -1073,7 +1157,7 @@ def main():
     elif pivot:
         print("\n📊 Step 6: 生成配件统计表...")
         stats_file = os.path.join(DESKTOP, f"{input_filename}配件统计表.xlsx")
-        stats_wb = create_stats_workbook(vertical, pivot, input_filename)
+        stats_wb = create_stats_workbook(vertical, pivot, input_filename, line_map)
         stats_wb.save(stats_file)
         print(f"✅ 配件统计表已保存至：{stats_file}")
     else:
