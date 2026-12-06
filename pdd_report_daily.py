@@ -1005,9 +1005,13 @@ def read_source_file(file_path: str) -> list:
                     reader = csv.DictReader(f)
                     # 清理表头中的制表符和空白字符
                     reader.fieldnames = [clean_header(h) for h in reader.fieldnames]
-                    # 逐条读，顺便记下这条记录在源文件里的物理行号
-                    for row_dict in reader:
-                        row_dict[SRC_LINE_KEY] = reader.line_num
+                    # 逐条读，顺便记下这条记录在表格软件里看到的行号
+                    # 注：不能用 reader.line_num（那是对应第几个物理行）。
+                    # 备注里带换行符的订单在 CSV 里会占好几个物理行，
+                    # 但 Excel 仍只算一行，两者最多能差十几行；这里按记录数走，
+                    # 表头算第 1 行、首条数据算第 2 行，与 Excel 完全一致。
+                    for src_row, row_dict in enumerate(reader, start=2):
+                        row_dict[SRC_LINE_KEY] = src_row
                         rows.append(row_dict)
                 all_rows = rows
                 print(f"   文件编码：{enc}")
